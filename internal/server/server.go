@@ -60,41 +60,60 @@ func (s *server) Watch(_ *managerpb.WatchRequest, stream grpc.ServerStreamingSer
 	}
 }
 
+const (
+	heartbeatInterval   = 2 * time.Second
+	maxMissedHeartbeats = 3
+)
+
 func (s *server) Heartbeat(stream grpc.BidiStreamingServer[managerpb.HeartbeatRequest, managerpb.HeartbeatResponse]) error {
 	peerInfo, _ := peer.FromContext(stream.Context())
 	addr := peerInfo.Addr.String()
 
-	// Start a goroutine to send heartbeats to the client
-	done := make(chan struct{})
+	recvCh := make(chan *managerpb.HeartbeatRequest)
+	errCh := make(chan error, 1)
+
+	// Receive client pings in background
 	go func() {
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
 		for {
-			select {
-			case <-ticker.C:
-				pong := &managerpb.HeartbeatResponse{}
-				if err := stream.Send(pong); err != nil {
-					log.Printf("Error sending heartbeat pong: %v", err)
-					close(done)
-					return
-				}
-			case <-done:
+			ping, err := stream.Recv()
+			if err != nil {
+				errCh <- err
 				return
 			}
+			recvCh <- ping
 		}
 	}()
 
+	missed := 0
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+
 	for {
-		ping, err := stream.Recv()
-		if err != nil {
+		select {
+		case ping := <-recvCh:
+			missed = 0
+			s.registry.UpdateHeartbeat(addr, ping.GetHealthy())
+			log.Printf("Received heartbeat from %v at %v", addr, time.Now())
+
+		case err := <-errCh:
 			log.Printf("Heartbeat stream closed from %v: %v", addr, err)
 			s.registry.RemoveService(addr)
-			close(done)
 			return nil
-		}
 
-		s.registry.UpdateHeartbeat(addr, ping.GetHealthy())
-		log.Printf("Received heartbeat from %v at %v", addr, time.Now())
+		case <-ticker.C:
+			pong := &managerpb.HeartbeatResponse{}
+			if err := stream.Send(pong); err != nil {
+				log.Printf("Error sending heartbeat to %v: %v", addr, err)
+				s.registry.RemoveService(addr)
+				return nil
+			}
+			missed++
+			if missed >= maxMissedHeartbeats {
+				log.Printf("Removing %v: no heartbeat received after %d pings", addr, missed)
+				s.registry.RemoveService(addr)
+				return nil
+			}
+		}
 	}
 }
 
