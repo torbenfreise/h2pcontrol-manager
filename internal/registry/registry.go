@@ -1,7 +1,7 @@
 package registry
 
 import (
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -64,14 +64,13 @@ func (r *Registry) RegisterService(in *manager.RegisterRequest, addr string) (*m
 		Definition: in.GetService(),
 		Healthy:    true,
 	}
-
 	r.mu.Lock()
+
 	r.services[addr] = entry
 	r.notify()
+	slog.Info("service connected", "service", "manager", "name", entry.Definition.GetName(), "addr", addr)
+
 	r.mu.Unlock()
-
-	log.Printf("Service connected: '%v' ", in.GetService().GetName())
-
 	return &manager.RegisterResponse{}, nil
 }
 
@@ -97,8 +96,29 @@ func (r *Registry) List() (*manager.ListResponse, error) {
 func (r *Registry) RemoveService(addr string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.services, addr)
-	r.notify()
+	if entry, ok := r.services[addr]; ok {
+		slog.Info("service disconnected", "service", "manager", "name", entry.Definition.GetName(), "addr", addr)
+		delete(r.services, addr)
+		r.notify()
+	} else {
+		slog.Warn("tried to remove unknown service", "name", "unknown", "addr", addr)
+	}
+}
+
+// GetEntry returns the entry for the given address, or nil if not found.
+func (r *Registry) GetEntry(addr string) *Entry {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.services[addr]
+}
+
+// ServiceName returns the name of the service for the given address,
+// or "unknown" if the address is not registered.
+func (r *Registry) ServiceName(addr string) string {
+	if entry := r.GetEntry(addr); entry != nil {
+		return entry.Definition.GetName()
+	}
+	return "unknown"
 }
 
 func (r *Registry) UpdateHeartbeat(addr string, healthy bool) {
@@ -106,7 +126,7 @@ func (r *Registry) UpdateHeartbeat(addr string, healthy bool) {
 	defer r.mu.Unlock()
 	if entry, ok := r.services[addr]; ok {
 		entry.LastSeen = time.Now()
-		r.notify()
 		entry.Healthy = healthy
+		r.notify()
 	}
 }

@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"time"
 
+	"github.com/torbenfreise/h2pcontrol-manager/internal/logging"
 	"github.com/torbenfreise/h2pcontrol-manager/internal/registry"
 
 	managergrpc "buf.build/gen/go/beyer-labs/h2pcontrol/grpc/go/h2pcontrol/manager/v1/managerv1grpc"
@@ -65,6 +66,70 @@ const (
 	maxMissedHeartbeats = 3
 )
 
+func protoLevelToSlog(l managerpb.Level) slog.Level {
+	switch l {
+	case managerpb.Level_LEVEL_DEBUG:
+		return slog.LevelDebug
+	case managerpb.Level_LEVEL_WARN:
+		return slog.LevelWarn
+	case managerpb.Level_LEVEL_ERROR:
+		return slog.LevelError
+	case managerpb.Level_LEVEL_INFO, managerpb.Level_LEVEL_UNSPECIFIED:
+		return slog.LevelInfo
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func (s *server) Log(stream grpc.ClientStreamingServer[managerpb.LogRequest, managerpb.LogResponse]) error {
+	peerInfo, _ := peer.FromContext(stream.Context())
+	addr := peerInfo.Addr.String()
+	recvCh := make(chan *managerpb.LogRequest)
+	errCh := make(chan error, 1)
+
+	go func() {
+		for {
+			logStatement, err := stream.Recv()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			recvCh <- logStatement
+		}
+	}()
+
+	for {
+		select {
+		case <-stream.Context().Done():
+			return nil
+		case logStatement := <-recvCh:
+			level := protoLevelToSlog(logStatement.GetLevel())
+			rec := slog.NewRecord(logStatement.GetTimestamp().AsTime(), level, logStatement.GetMessage(), 0)
+			rec.AddAttrs(slog.String("service", logStatement.GetServiceName()))
+			for _, attr := range logStatement.GetAttrs() {
+				key := attr.GetKey()
+				v := attr.GetValue()
+				switch {
+				case v.HasIntValue():
+					rec.AddAttrs(slog.Int64(key, v.GetIntValue()))
+				case v.HasDoubleValue():
+					rec.AddAttrs(slog.Float64(key, v.GetDoubleValue()))
+				case v.HasBoolValue():
+					rec.AddAttrs(slog.Bool(key, v.GetBoolValue()))
+				default:
+					rec.AddAttrs(slog.String(key, v.GetStringValue()))
+				}
+			}
+			_ = slog.Default().Handler().Handle(stream.Context(), rec)
+
+		case err := <-errCh:
+			slog.Debug("log stream closed", "service", "manager", "name", s.registry.ServiceName(addr), "addr", addr, "error", err)
+			_ = stream.SendAndClose(&managerpb.LogResponse{})
+			return nil
+		}
+	}
+}
+
 func (s *server) Heartbeat(stream grpc.BidiStreamingServer[managerpb.HeartbeatRequest, managerpb.HeartbeatResponse]) error {
 	peerInfo, _ := peer.FromContext(stream.Context())
 	addr := peerInfo.Addr.String()
@@ -93,23 +158,23 @@ func (s *server) Heartbeat(stream grpc.BidiStreamingServer[managerpb.HeartbeatRe
 		case ping := <-recvCh:
 			missed = 0
 			s.registry.UpdateHeartbeat(addr, ping.GetHealthy())
-			log.Printf("Received heartbeat from %v at %v", addr, time.Now())
+			slog.Debug("received heartbeat", "service", "manager", "name", s.registry.ServiceName(addr), "addr", addr)
 
 		case err := <-errCh:
-			log.Printf("Heartbeat stream closed from %v: %v", addr, err)
+			slog.Debug("heartbeat stream closed", "service", "manager", "name", s.registry.ServiceName(addr), "addr", addr, "error", err)
 			s.registry.RemoveService(addr)
 			return nil
 
 		case <-ticker.C:
 			pong := &managerpb.HeartbeatResponse{}
 			if err := stream.Send(pong); err != nil {
-				log.Printf("Error sending heartbeat to %v: %v", addr, err)
+				slog.Error("error sending heartbeat", "service", "manager", "name", s.registry.ServiceName(addr), "addr", addr, "error", err)
 				s.registry.RemoveService(addr)
 				return nil
 			}
 			missed++
 			if missed >= maxMissedHeartbeats {
-				log.Printf("Removing %v: no heartbeat received after %d pings", addr, missed)
+				slog.Warn("removing service, no heartbeat received", "service", "manager", "name", s.registry.ServiceName(addr), "addr", addr, "missed", missed)
 				s.registry.RemoveService(addr)
 				return nil
 			}
@@ -117,11 +182,16 @@ func (s *server) Heartbeat(stream grpc.BidiStreamingServer[managerpb.HeartbeatRe
 	}
 }
 
-func RunServer(port int) {
-	lis, err := net.Listen("tcp4", fmt.Sprintf(":%d", port))
-
+func RunServer(port int, logLevel slog.Level) error {
+	cleanupLog, err := logging.Setup(logLevel)
 	if err != nil {
-		log.Fatalf("failed to listen: %v", err)
+		return fmt.Errorf("set up logging: %w", err)
+	}
+	defer cleanupLog()
+
+	lis, err := net.Listen("tcp4", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return fmt.Errorf("listen on port %d: %w", port, err)
 	}
 
 	srv := &server{
@@ -138,9 +208,10 @@ func RunServer(port int) {
 	s := grpc.NewServer(serverOpts...)
 	srv.grpcServer = s
 	managergrpc.RegisterManagerServiceServer(s, srv)
-	log.Printf("server listening at %v", lis.Addr())
+	slog.Info(fmt.Sprintf("server listening on %s", lis.Addr()), "service", "manager")
 
 	if err := s.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-		log.Fatalf("Failed to serve: %v", err)
+		return fmt.Errorf("serve: %w", err)
 	}
+	return nil
 }
