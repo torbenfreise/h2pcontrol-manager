@@ -14,7 +14,7 @@ import (
 
 // prettyHandler formats log lines as:
 //
-//	2026-06-13 10:00:14  [manager]  INFO  - server listening on 0.0.0.0:50051  key=value ...
+//	2026-06-13 10:00:14  manager  INFO  - server listening on 0.0.0.0:50051  key=value ...
 type prettyHandler struct {
 	w            io.Writer
 	mu           *sync.Mutex
@@ -52,7 +52,7 @@ func (h *prettyHandler) Handle(_ context.Context, r slog.Record) error {
 	if len(service) > *h.serviceWidth {
 		*h.serviceWidth = len(service)
 	}
-	_, _ = fmt.Fprintf(h.w, "%s  [%-*s]  %-5s - %s", ts, *h.serviceWidth, service, level, strings.TrimRight(r.Message, "\n"))
+	_, _ = fmt.Fprintf(h.w, "%s  %-*s  %-5s - %s", ts, *h.serviceWidth, service, level, strings.TrimRight(r.Message, "\n"))
 	for _, a := range rest {
 		_, _ = fmt.Fprintf(h.w, "  %s=%s", a.Key, a.Value.String())
 	}
