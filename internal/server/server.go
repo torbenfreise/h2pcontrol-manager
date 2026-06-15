@@ -102,7 +102,8 @@ func (s *server) Log(stream grpc.ClientStreamingServer[managerpb.LogRequest, man
 		select {
 		case <-stream.Context().Done():
 			return nil
-		case logStatement := <-recvCh:
+		case logRequest := <-recvCh:
+			logStatement := logRequest.GetEntry()
 			level := protoLevelToSlog(logStatement.GetLevel())
 			rec := slog.NewRecord(logStatement.GetTimestamp().AsTime(), level, logStatement.GetMessage(), 0)
 			rec.AddAttrs(slog.String("service", logStatement.GetServiceName()))
