@@ -2,12 +2,17 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"os"
+	"strings"
 	"time"
 
+	"github.com/nxadm/tail"
 	"github.com/torbenfreise/h2pcontrol-manager/internal/logging"
 	"github.com/torbenfreise/h2pcontrol-manager/internal/registry"
 
@@ -16,12 +21,14 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type server struct {
 	managergrpc.UnimplementedManagerServiceServer
 	registry   *registry.Registry
 	grpcServer *grpc.Server
+	logPath    string
 }
 
 func (s *server) Register(ctx context.Context, in *managerpb.RegisterRequest) (*managerpb.RegisterResponse, error) {
@@ -58,6 +65,165 @@ func (s *server) Watch(_ *managerpb.WatchRequest, stream grpc.ServerStreamingSer
 				return err
 			}
 		}
+	}
+}
+
+func (s *server) StreamLogs(req *managerpb.StreamLogsRequest, stream grpc.ServerStreamingServer[managerpb.StreamLogsResponse]) error {
+	follow := req.GetFollow()
+
+	var location *tail.SeekInfo
+	switch {
+	case req.HasTail():
+		offset, err := offsetOfLastN(s.logPath, req.GetTail())
+		if err != nil {
+			return fmt.Errorf("compute tail offset: %w", err)
+		}
+		location = &tail.SeekInfo{Offset: offset, Whence: io.SeekStart}
+	case follow:
+		location = &tail.SeekInfo{Offset: 0, Whence: io.SeekEnd}
+	default:
+		// Neither tail nor follow are set ->  start from the beginning
+		location = &tail.SeekInfo{Offset: 0, Whence: io.SeekStart}
+	}
+
+	t, err := tail.TailFile(s.logPath, tail.Config{
+		Follow:    follow,
+		ReOpen:    follow,
+		MustExist: true,
+		Location:  location,
+	})
+	if err != nil {
+		return fmt.Errorf("tail log file: %w", err)
+	}
+	defer func() { _ = t.Stop() }()
+
+	for {
+		select {
+		case <-stream.Context().Done():
+			return nil
+		case line, ok := <-t.Lines:
+			if !ok {
+				return nil
+			}
+			if line.Err != nil {
+				return line.Err
+			}
+			entry, err := parseJSONLogLine(line.Text)
+			if err != nil {
+				continue
+			}
+			if err := stream.Send(&managerpb.StreamLogsResponse{Entry: entry}); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// offsetOfLastN returns the byte offset of the start of the Nth-to-last line in the file.
+func offsetOfLastN(path string, n int64) (int64, error) {
+	if n < 0 {
+		return 0, nil // all lines
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return size, nil // no lines
+	}
+	// Read file in chunks to save memory
+	const chunkSize = 8192
+	buf := make([]byte, chunkSize)
+	count := int64(0)
+	pos := size
+
+	for pos > 0 {
+		readSize := int64(chunkSize)
+		if readSize > pos {
+			readSize = pos
+		}
+		pos -= readSize
+		if _, err := f.ReadAt(buf[:readSize], pos); err != nil {
+			return 0, err
+		}
+		for i := readSize - 1; i >= 0; i-- {
+			if buf[i] == '\n' {
+				count++
+				if count == n {
+					return pos + i + 1, nil
+				}
+			}
+		}
+	}
+	return 0, nil
+}
+
+func parseJSONLogLine(text string) (*managerpb.LogEntry, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(text), &raw); err != nil {
+		return nil, err
+	}
+
+	var ts time.Time
+	if v, ok := raw["time"]; ok {
+		_ = json.Unmarshal(v, &ts)
+		delete(raw, "time")
+	}
+	var level string
+	if v, ok := raw["level"]; ok {
+		_ = json.Unmarshal(v, &level)
+		delete(raw, "level")
+	}
+	var msg string
+	if v, ok := raw["msg"]; ok {
+		_ = json.Unmarshal(v, &msg)
+		delete(raw, "msg")
+	}
+	var service string
+	if v, ok := raw["service"]; ok {
+		_ = json.Unmarshal(v, &service)
+		delete(raw, "service")
+	}
+
+	var attrs []*managerpb.Attr
+	for key, val := range raw {
+		av := &managerpb.AttrValue{}
+		var s string
+		if err := json.Unmarshal(val, &s); err == nil {
+			av.SetStringValue(s)
+		} else {
+			av.SetStringValue(string(val))
+		}
+		attrs = append(attrs, managerpb.Attr_builder{Key: key, Value: av}.Build())
+	}
+
+	return managerpb.LogEntry_builder{
+		ServiceName: service,
+		Level:       slogLevelStringToProto(level),
+		Message:     msg,
+		Timestamp:   timestamppb.New(ts),
+		Attrs:       attrs,
+	}.Build(), nil
+}
+
+func slogLevelStringToProto(s string) managerpb.Level {
+	switch strings.ToUpper(s) {
+	case "DEBUG":
+		return managerpb.Level_LEVEL_DEBUG
+	case "INFO":
+		return managerpb.Level_LEVEL_INFO
+	case "WARN", "WARNING":
+		return managerpb.Level_LEVEL_WARN
+	case "ERROR":
+		return managerpb.Level_LEVEL_ERROR
+	default:
+		return managerpb.Level_LEVEL_INFO
 	}
 }
 
@@ -183,8 +349,8 @@ func (s *server) Heartbeat(stream grpc.BidiStreamingServer[managerpb.HeartbeatRe
 	}
 }
 
-func RunServer(port int, logLevel slog.Level) error {
-	cleanupLog, err := logging.Setup(logLevel)
+func RunServer(port int) error {
+	logPath, cleanupLog, err := logging.Setup()
 	if err != nil {
 		return fmt.Errorf("set up logging: %w", err)
 	}
@@ -197,6 +363,7 @@ func RunServer(port int, logLevel slog.Level) error {
 
 	srv := &server{
 		registry: registry.NewRegistry(),
+		logPath:  logPath,
 	}
 
 	serverOpts := []grpc.ServerOption{
@@ -210,6 +377,7 @@ func RunServer(port int, logLevel slog.Level) error {
 	srv.grpcServer = s
 	managergrpc.RegisterManagerServiceServer(s, srv)
 	slog.Info(fmt.Sprintf("server listening on %s", lis.Addr()), "service", "manager")
+	fmt.Fprintf(os.Stderr, "h2pmanager started on %s\n", lis.Addr())
 
 	if err := s.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 		return fmt.Errorf("serve: %w", err)

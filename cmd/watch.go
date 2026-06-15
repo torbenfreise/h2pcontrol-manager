@@ -11,7 +11,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var watch = &cobra.Command{
+var watchCmd = &cobra.Command{
 	Use:               "watch",
 	Short:             "Watch active services",
 	Long:              "Stream registry updates from the h2pcontrol manager, reprinting the service list on every change.",
@@ -44,6 +44,6 @@ var watch = &cobra.Command{
 }
 
 func init() {
-	registerClientFlags(watch)
-	rootCmd.AddCommand(watch)
+	registerClientFlags(watchCmd)
+	rootCmd.AddCommand(watchCmd)
 }
