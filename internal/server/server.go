@@ -89,6 +89,7 @@ func (s *server) StreamLogs(req *managerpb.StreamLogsRequest, stream grpc.Server
 	t, err := tail.TailFile(s.logPath, tail.Config{
 		Follow:    follow,
 		ReOpen:    follow,
+		Poll:      follow,
 		MustExist: true,
 		Location:  location,
 	})
