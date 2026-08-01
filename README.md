@@ -73,6 +73,10 @@ INFO    -  [17:04:28] Serving on http://127.0.0.1:8000/
 
 ```
 
+## Relationship to prior work
+
+See [ATTRIBUTION.md](ATTRIBUTION.md).
+
 ## Formatting and Linting
 
 This project uses [golangci-lint](https://golangci-lint.run) for linting. The same configuration runs in CI via
